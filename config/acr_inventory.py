@@ -66,6 +66,13 @@ METRICS = {  # Azure Monitor metric name -> output column
     "serverLoad": "peak_server_load_pct",
 }
 
+# Key metrics, read per shard (ShardId) and added up so clustered caches report the whole cache
+KEY_METRICS = {  # metric -> (aggregation, output column, how to combine over time)
+    "totalkeys": ("Maximum", "peak_total_keys", "max"),     # highest key count in the window
+    "evictedkeys": ("Total", "evicted_keys", "sum"),        # keys evicted in the window
+    "expiredkeys": ("Total", "expired_keys", "sum"),        # keys expired (TTL) in the window
+}
+
 MAX_WORKERS = 8
 
 
@@ -276,10 +283,51 @@ def fetch_metrics(cred, rows: list[dict], days: int) -> dict[str, dict]:
                     result.setdefault("_error", str(e)[:200])
             return rid, result
 
+    def key_metrics(client, rid):
+        """Per-shard key metrics, summed across shards."""
+        out = {}
+        for name, (agg, _, combine) in KEY_METRICS.items():
+            try:
+                resp = client.metrics.list(resource_uri=rid, timespan=timespan,
+                                           interval="PT1H", metricnames=name,
+                                           aggregation=agg, filter="ShardId eq '*'")
+            except Exception:                      # noqa: BLE001 - no shard split: whole cache
+                try:
+                    resp = client.metrics.list(resource_uri=rid, timespan=timespan,
+                                               interval="PT1H", metricnames=name,
+                                               aggregation=agg)
+                except Exception as e:             # noqa: BLE001
+                    out[name] = None
+                    out.setdefault("_error", str(e)[:200])
+                    continue
+            per_time: dict = {}
+            attr = "maximum" if agg == "Maximum" else "total"
+            for m in resp.value:
+                for ts in m.timeseries:            # one series per shard
+                    for d in ts.data:
+                        v = getattr(d, attr)
+                        if v is not None:
+                            per_time[d.time_stamp] = per_time.get(d.time_stamp, 0) + v
+            if not per_time:
+                out[name] = None
+            else:
+                out[name] = max(per_time.values()) if combine == "max" else sum(per_time.values())
+        return out
+
+    def one_with_keys(row):
+        rid, res = one(row)
+        res = dict(res)
+        keys = key_metrics(client_for(row["subscriptionId"]), rid)
+        if keys.get("_error") and not res.get("_error"):
+            res["_error"] = keys["_error"]
+        keys.pop("_error", None)
+        res.update(keys)
+        return rid, res
+
     for sub in {r["subscriptionId"] for r in rows}:   # create clients up front
         client_for(sub)
     with ThreadPoolExecutor(MAX_WORKERS) as pool:
-        results = dict(pool.map(one, rows))
+        results = dict(pool.map(one_with_keys, rows))
 
     # Report failures instead of silently leaving blank cells
     errors = {rid: r["_error"] for rid, r in results.items() if r.get("_error")}
@@ -455,6 +503,10 @@ def build_acr_row(r: dict, sub_names: dict, metrics: dict | None,
         "peak_used_memory_gb": None,
         "peak_connected_clients": None,
         "peak_server_load_pct": None,
+        "peak_total_keys": None,
+        "evicted_keys": None,
+        "expired_keys": None,
+        "avg_bytes_per_key": None,
         # migration
         "ms_tool_eligible": not blockers,
         "ms_tool_blockers": ", ".join(blockers) or None,
@@ -470,6 +522,14 @@ def build_acr_row(r: dict, sub_names: dict, metrics: dict | None,
             if v is not None and name == "usedmemory":
                 v = v / 1024 ** 3
             row[col] = round(v, 2) if isinstance(v, float) else v
+    if metrics is not None:
+        m = metrics.get(r["id"]) or {}
+        for name, (_, col, _) in KEY_METRICS.items():
+            v = m.get(name)
+            row[col] = int(v) if v is not None else None
+        if row.get("peak_total_keys") and row.get("peak_used_memory_gb"):
+            row["avg_bytes_per_key"] = int(row["peak_used_memory_gb"] * 1024 ** 3
+                                           / row["peak_total_keys"])
     row["memory_usage_band"] = memory_band(row["peak_used_memory_pct"])
 
     # Geo-replication partner: name from the linked-server id, role/location from the API

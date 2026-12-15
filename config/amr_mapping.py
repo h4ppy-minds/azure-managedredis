@@ -109,6 +109,7 @@ CONTEXT_COLUMNS = [
     "sku", "size", "shard_count", "replicas_per_primary", "clustered", "total_memory_gb", "usable_memory_gb",
     "peak_used_memory_pct", "memory_usage_band", "peak_used_memory_gb",
     "peak_server_load_pct", "peak_connected_clients",
+    "peak_total_keys", "evicted_keys", "expired_keys", "avg_bytes_per_key",
     "geo_replication", "geo_role", "geo_partner_name", "geo_partner_location",
     "data_persistence", "maxmemory_policy", "auth",
     "private_endpoints", "ms_tool_eligible",
@@ -159,7 +160,14 @@ def map_cache(row: dict) -> dict:
         need, basis = None, "unknown sku size"
     elif peak_pct is not None and peak_pct >= FULL_CACHE_PCT:
         need, basis = usable * FULL_CACHE_UPSIZE, "cache was full: usable +25%"
-        notes.append("peaked >= 90%: check evicted keys, demand may be higher")
+        evicted = num(row.get("evicted_keys"))
+        if evicted:
+            notes.append(f"peaked >= 90% and evicted {int(evicted):,} keys in 30 days: "
+                         f"cache was full, real demand is higher")
+        elif evicted == 0:
+            notes.append("peaked >= 90% but no evictions: full but not losing keys")
+        else:
+            notes.append("peaked >= 90%: check evicted keys, demand may be higher")
     elif peak_gb is not None:
         need, basis = max(peak_gb * GROWTH_HEADROOM, 0.1), "peak used +20%"
     else:
