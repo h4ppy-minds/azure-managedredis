@@ -585,6 +585,88 @@ def build_summary(acr: pd.DataFrame, ent: pd.DataFrame) -> list[tuple[str, pd.Da
     return blocks
 
 
+PREFERRED_PRIMARY_REGION = "eastus2"   # tie-breaker when Azure doesn't report geo roles
+
+
+def geo_merged_view(acr: pd.DataFrame) -> pd.DataFrame:
+    """One row per primary/standalone cache; geo secondaries folded into their primary.
+
+    Adds acr_topology and the secondary's name, location, subscription and SKU.
+    Passive geo-replication: primary = read/write, secondary = read-only replica.
+    """
+    if acr.empty:
+        return acr
+    rows = acr.to_dict("records")
+    by_name = {}
+    for r in rows:
+        by_name.setdefault(str(r.get("name")), []).append(r)
+
+    def partner_of(r):
+        cands = by_name.get(str(r.get("geo_partner_name")), [])
+        loc = str(r.get("geo_partner_location") or "").replace(" ", "").lower()
+        for c in cands:
+            if not loc or str(c.get("location")).lower() == loc:
+                return c
+        return cands[0] if cands else None
+
+    def role_of(r, partner):
+        role = str(r.get("geo_role") or "").lower()
+        if role in ("primary", "secondary"):
+            return role, "reported by azure"
+        if partner is not None:
+            p_role = str(partner.get("geo_role") or "").lower()
+            if p_role in ("primary", "secondary"):
+                return ("secondary" if p_role == "primary" else "primary"), "inferred from partner"
+            mine = str(r.get("location")).lower() == PREFERRED_PRIMARY_REGION
+            theirs = str(partner.get("location")).lower() == PREFERRED_PRIMARY_REGION
+            if mine != theirs:
+                return ("primary" if mine else "secondary"), f"assumed: {PREFERRED_PRIMARY_REGION} is primary"
+            return ("primary" if str(r["name"]) <= str(partner["name"]) else "secondary"), \
+                "assumed: name order"
+        return "primary", "partner not in inventory"
+
+    out = []
+    for r in rows:
+        tier = str(r.get("sku") or "").lower()
+        geo = str(r.get("geo_replication") or "none") != "none"
+        new = dict(r)
+        new.update({"acr_topology": None, "geo_role_resolved": None, "geo_role_source": None,
+                    "secondary_instance_name": None, "secondary_location": None,
+                    "secondary_subscription": None, "secondary_sku": None,
+                    "secondary_size": None, "secondary_same_size": None})
+        if geo:
+            partner = partner_of(r)
+            role, source = role_of(r, partner)
+            if role == "secondary" and partner is not None:
+                continue                              # folded into its primary's row
+            new["acr_topology"] = "geo-replicated (primary read/write, secondary read-only)"
+            new["geo_role_resolved"], new["geo_role_source"] = role, source
+            new["secondary_instance_name"] = r.get("geo_partner_name")
+            if partner is not None:
+                new["secondary_location"] = partner.get("location")
+                new["secondary_subscription"] = partner.get("subscription")
+                new["secondary_sku"] = partner.get("sku")
+                new["secondary_size"] = partner.get("size")
+                new["secondary_same_size"] = (partner.get("size") == r.get("size")
+                                              and partner.get("shard_count") == r.get("shard_count"))
+            else:
+                new["secondary_location"] = r.get("geo_partner_location")
+        elif tier == "basic":
+            new["acr_topology"] = "standalone (single node, no replica)"
+        elif r.get("clustered"):
+            new["acr_topology"] = f"ha clustered ({int(r.get('shard_count') or 0)} shards)"
+        else:
+            new["acr_topology"] = "ha (primary + replica)"
+        out.append(new)
+
+    df = pd.DataFrame(out)
+    # put the new columns right after the identity columns
+    first = ["name", "acr_topology", "geo_role_resolved", "secondary_instance_name",
+             "secondary_location", "secondary_subscription", "secondary_sku", "secondary_size",
+             "secondary_same_size", "geo_role_source"]
+    return df[first + [c for c in df.columns if c not in first]]
+
+
 def write_outputs(acr: pd.DataFrame, ent: pd.DataFrame, path: str) -> None:
     from openpyxl.styles import Font, PatternFill
     from openpyxl.utils import get_column_letter
@@ -618,7 +700,8 @@ def write_outputs(acr: pd.DataFrame, ent: pd.DataFrame, path: str) -> None:
             ws.column_dimensions[c].width = 14
 
         for name, df in [("acr_inventory", acr), ("enterprise_inventory", ent),
-                         ("unmapped_env_tags", unmapped)]:
+                         ("unmapped_env_tags", unmapped),
+                         ("acr_geo_merged", geo_merged_view(acr))]:
             if df.empty:
                 df = pd.DataFrame({"note": ["none found"]})
             df.to_excel(xw, sheet_name=name, index=False)

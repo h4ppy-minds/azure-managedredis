@@ -9,6 +9,8 @@ Reads amr_mapping.xlsx (from amr_mapping.py) and writes amr_capacity_plan.xlsx:
   pe_by_env        private endpoints per subscription x region x environment
   sku_reservation  AMR instances and GB per subscription x region x SKU
   instance_plan    one row per AMR instance to build (DR pairs = 2 rows)
+  by_migration_unit one row per source cache to migrate; geo secondaries folded into
+                   their primary (named in secondary_instance_name)
 
 Each AMR instance gets one private endpoint in every landing-zone region
 (LZ_REGIONS in amr_mapping.py). A geo-replicated DR pair is two instances,
@@ -138,6 +140,21 @@ def sku_table(inst: pd.DataFrame) -> pd.DataFrame:
                          .fillna(0).map("{:06.0f}".format)).drop(columns="_n")
 
 
+def migration_units(df: pd.DataFrame, regions: list[str]) -> pd.DataFrame:
+    """One row per migration unit (geo secondaries folded into their primary)."""
+    d = df[df["amr_instances"] > 0].copy()
+    geo = d["amr_geo_pair_role"].astype(str).str.startswith("geo primary")
+    d["secondary_instance_name"] = d["geo_partner_name"].where(geo) \
+        if "geo_partner_name" in d else None
+    cols = ["name", "secondary_instance_name", "environment", "humana_application_id",
+            "amr_target_subscription", "amr_deployment_topology", "amr_suggested_sku",
+            "amr_suggested_vcpus", "amr_instances", "amr_primary_location",
+            "amr_secondary_location", *[f"amr_pe_{r}" for r in regions], "amr_pe_total"]
+    out = d[[c for c in cols if c in d.columns]].rename(columns={"name": "source_cache"})
+    return out.sort_values(["amr_target_subscription", "amr_primary_location", "source_cache"],
+                           na_position="last").reset_index(drop=True)
+
+
 def summary_table(df, inst, subnets) -> pd.DataFrame:
     rows = []
     for sub in sorted(df["amr_target_subscription"].dropna().unique()):
@@ -205,6 +222,7 @@ def main() -> None:
         "pe_by_env": pe_by_env(df, regions),
         "sku_reservation": sku_table(inst),
         "instance_plan": inst,
+        "by_migration_unit": migration_units(df, regions),
     }
     write(sheets, args.out)
     print(f"{len(inst)} AMR instances, {int(df['amr_pe_total'].sum())} private endpoints "

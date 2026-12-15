@@ -10,6 +10,9 @@ and writes amr_pricing.xlsx:
               split by target subscription, environment and topology
   per_cache   cost per cache: ACR today, AMR target, difference and %
   price_list  every per-node price used, by region and SKU
+  per_cache_geo_merged   per_cache without geo secondaries (their cost is in the primary
+              row), with acr_topology, secondary name and the compute option priced
+  tier_comparison_<region>  Balanced vs Compute vs Memory Optimized: cost per vCPU / GB
 
 How cost is calculated (price = one node per hour, x 730 hours a month)
   ACR Basic      1 node                    ("Cache" meter, Basic)
@@ -213,6 +216,84 @@ def price_rows(df: pd.DataFrame, idx: dict, hours: int) -> pd.DataFrame:
     return pd.DataFrame(out)
 
 
+# AMR SKU vCPUs and memory (GB), from the Azure Managed Redis pricing page
+AMR_SPECS = {
+    "B0": (0.5, 2), "B1": (1, 2), "B3": (3, 2), "B5": (6, 2), "B10": (12, 4), "B20": (24, 8),
+    "B50": (60, 16), "B100": (120, 32), "B150": (175, 48), "B250": (235, 64),
+    "B350": (360, 96), "B500": (480, 128), "B700": (720, 192), "B1000": (960, 256),
+    "M10": (12, 2), "M20": (24, 4), "M50": (60, 8), "M100": (120, 16), "M150": (175, 24),
+    "M250": (235, 32), "M350": (360, 48), "M500": (480, 64), "M700": (720, 96),
+    "M1000": (960, 128), "M1500": (1440, 192), "M2000": (1920, 256),
+    "X3": (3, 4), "X5": (6, 4), "X10": (12, 8), "X20": (24, 16), "X50": (60, 32),
+    "X100": (120, 64), "X150": (175, 96), "X250": (235, 128), "X350": (360, 192),
+    "X500": (480, 256), "X700": (720, 320),
+}
+TIER_NAME = {"B": "Balanced", "M": "MemoryOptimized", "X": "ComputeOptimized"}
+
+
+def tier_comparison(idx: dict, region: str, hours: int) -> pd.DataFrame:
+    """Balanced vs Compute Optimized vs Memory Optimized: price per vCPU and per GB."""
+    rows = []
+    for size, (gb, cpu) in AMR_SPECS.items():
+        sku = f"{TIER_NAME[size[0]]}_{size}"
+        p = amr_node_price(idx, region, sku)
+        if p is None:
+            continue
+        ha_month = p * 2 * hours
+        rows.append({"tier": TIER_NAME[size[0]], "sku": sku, "memory_gb": gb, "vcpus": cpu,
+                     "gb_per_vcpu": round(gb / cpu, 2), "ha_monthly": round(ha_month, 2),
+                     "monthly_per_vcpu": round(ha_month / cpu, 2),
+                     "monthly_per_gb": round(ha_month / gb, 2)})
+    t = pd.DataFrame(rows)
+    if t.empty:
+        return t
+    # same vCPU count, other tiers: how much more / less
+    bal = t[t["tier"] == "Balanced"].set_index("vcpus")
+    def vs_bal(r):
+        if r["tier"] == "Balanced" or r["vcpus"] not in bal.index:
+            return None
+        b = bal.loc[[r["vcpus"]]].iloc[0]
+        return (f"{b['sku']} has same {r['vcpus']} vCPU, {b['memory_gb']} GB, "
+                f"{(r['ha_monthly'] / b['ha_monthly'] - 1) * 100:+.0f}% cost")
+    t["vs_balanced_same_vcpu"] = t.apply(vs_bal, axis=1)
+    return t.sort_values(["vcpus", "tier"]).reset_index(drop=True)
+
+
+def geo_merged_pricing(per_cache: pd.DataFrame, mapping: pd.DataFrame, idx: dict,
+                       hours: int) -> pd.DataFrame:
+    """Geo secondaries removed (cost already in the primary row) + compute option priced."""
+    m = mapping.set_index("name")
+    rows = []
+    for r in per_cache.to_dict("records"):
+        if r.get("result") == "in geo primary row":
+            continue
+        src = m.loc[r["name"]] if r["name"] in m.index else {}
+        if isinstance(src, pd.DataFrame):
+            src = src.iloc[0]
+        geo = str(r.get("amr_geo_pair_role", "")).startswith("geo primary")
+        opt_sku = src.get("amr_compute_option_sku") if len(src) else None
+        opt_month = None
+        if isinstance(opt_sku, str) and opt_sku:
+            _, _, opt_month = amr_monthly(idx, {**src.to_dict(), "amr_suggested_sku": opt_sku},
+                                          hours)
+        rows.append({
+            "name": r["name"],
+            "acr_topology": ("geo-replicated (primary read/write, secondary read-only)" if geo
+                             else "standalone (single node)" if str(r.get("sku")) == "basic"
+                             else "ha"),
+            "secondary_instance_name": src.get("geo_partner_name") if geo and len(src) else None,
+            **{k: v for k, v in r.items() if k != "name"},
+            "amr_suggested_vcpus": src.get("amr_suggested_vcpus") if len(src) else None,
+            "compute_option_sku": opt_sku if isinstance(opt_sku, str) else None,
+            "compute_option_vcpus": src.get("amr_compute_option_vcpus") if len(src) else None,
+            "compute_option_monthly": round(opt_month, 2) if opt_month is not None else None,
+            "compute_option_extra_monthly": (round(opt_month - r["amr_monthly"], 2)
+                                             if opt_month is not None and r.get("amr_monthly")
+                                             is not None else None),
+        })
+    return pd.DataFrame(rows)
+
+
 # --------------------------------------------------------------------------- #
 # Output
 # --------------------------------------------------------------------------- #
@@ -352,7 +433,12 @@ def main() -> None:
          per_cache["result"].fillna("not priced").value_counts()
          .rename_axis("result").reset_index(name="caches")),
     ]
-    write(args.out, {"per_cache": per_cache, "price_list": price_list}, blocks)
+    compare_region = "eastus2" if "eastus2" in regions else regions[0]
+    write(args.out, {"per_cache": per_cache, "price_list": price_list,
+                     "per_cache_geo_merged": geo_merged_pricing(per_cache, df, idx, args.hours),
+                     f"tier_comparison_{compare_region}": tier_comparison(idx, compare_region,
+                                                                          args.hours)},
+          blocks)
 
     t = totals(per_cache, None).iloc[0]
     word = "saving" if t["monthly_difference"] < 0 else "extra spend"

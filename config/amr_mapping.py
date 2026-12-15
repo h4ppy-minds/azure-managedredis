@@ -29,25 +29,29 @@ import pandas as pd
 # --------------------------------------------------------------------------- #
 # AMR SKUs and total memory (GB). AMR keeps ~20% for overhead, so
 # usable memory = total x AMR_USABLE_RATIO (B10: 12 GB total, ~9.6 GB usable).
-AMR_SKUS = {
-    "Balanced": [("Balanced_B0", 0.5), ("Balanced_B1", 1), ("Balanced_B3", 3),
-                 ("Balanced_B5", 6), ("Balanced_B10", 12), ("Balanced_B20", 24),
-                 ("Balanced_B50", 60), ("Balanced_B100", 120), ("Balanced_B150", 180),
-                 ("Balanced_B250", 240), ("Balanced_B350", 360), ("Balanced_B500", 480),
-                 ("Balanced_B700", 720), ("Balanced_B1000", 960)],
-    "MemoryOptimized": [("MemoryOptimized_M10", 12), ("MemoryOptimized_M20", 24),
-                        ("MemoryOptimized_M50", 60), ("MemoryOptimized_M100", 120),
-                        ("MemoryOptimized_M150", 180), ("MemoryOptimized_M250", 240),
-                        ("MemoryOptimized_M350", 360), ("MemoryOptimized_M500", 480),
-                        ("MemoryOptimized_M700", 720), ("MemoryOptimized_M1000", 960),
-                        ("MemoryOptimized_M1500", 1440), ("MemoryOptimized_M2000", 1920)],
-    "ComputeOptimized": [("ComputeOptimized_X3", 3), ("ComputeOptimized_X5", 6),
-                         ("ComputeOptimized_X10", 12), ("ComputeOptimized_X20", 24),
-                         ("ComputeOptimized_X50", 60), ("ComputeOptimized_X100", 120),
-                         ("ComputeOptimized_X150", 180), ("ComputeOptimized_X250", 240),
-                         ("ComputeOptimized_X350", 360), ("ComputeOptimized_X500", 480),
-                         ("ComputeOptimized_X700", 720)],
+AMR_SKUS = {   # (sku, total GB, vCPUs) from the Azure Managed Redis pricing page
+    "Balanced": [("Balanced_B0", 0.5, 2), ("Balanced_B1", 1, 2), ("Balanced_B3", 3, 2),
+                 ("Balanced_B5", 6, 2), ("Balanced_B10", 12, 4), ("Balanced_B20", 24, 8),
+                 ("Balanced_B50", 60, 16), ("Balanced_B100", 120, 32),
+                 ("Balanced_B150", 175, 48), ("Balanced_B250", 235, 64),
+                 ("Balanced_B350", 360, 96), ("Balanced_B500", 480, 128),
+                 ("Balanced_B700", 720, 192), ("Balanced_B1000", 960, 256)],
+    "MemoryOptimized": [("MemoryOptimized_M10", 12, 2), ("MemoryOptimized_M20", 24, 4),
+                        ("MemoryOptimized_M50", 60, 8), ("MemoryOptimized_M100", 120, 16),
+                        ("MemoryOptimized_M150", 175, 24), ("MemoryOptimized_M250", 235, 32),
+                        ("MemoryOptimized_M350", 360, 48), ("MemoryOptimized_M500", 480, 64),
+                        ("MemoryOptimized_M700", 720, 96), ("MemoryOptimized_M1000", 960, 128),
+                        ("MemoryOptimized_M1500", 1440, 192),
+                        ("MemoryOptimized_M2000", 1920, 256)],
+    "ComputeOptimized": [("ComputeOptimized_X3", 3, 4), ("ComputeOptimized_X5", 6, 4),
+                         ("ComputeOptimized_X10", 12, 8), ("ComputeOptimized_X20", 24, 16),
+                         ("ComputeOptimized_X50", 60, 32), ("ComputeOptimized_X100", 120, 64),
+                         ("ComputeOptimized_X150", 175, 96), ("ComputeOptimized_X250", 235, 128),
+                         ("ComputeOptimized_X350", 360, 192), ("ComputeOptimized_X500", 480, 256),
+                         ("ComputeOptimized_X700", 720, 320)],
 }
+SKU_GB = {sku: gb for tier in AMR_SKUS.values() for sku, gb, _ in tier}
+SKU_VCPU = {sku: cpu for tier in AMR_SKUS.values() for sku, _, cpu in tier}
 AMR_USABLE_RATIO = 0.80
 AMR_PREVIEW_ABOVE_GB = 350        # sizes over 350 GB are preview
 GEO_REPLICATION_MIN_GB = 12       # active geo-replication needs B10 or larger
@@ -64,8 +68,12 @@ GEO_TOPOLOGY = "DR-ActiveActive"  # ACR geo-replicated pair: replicated data -> 
 GROWTH_HEADROOM = 1.20            # size for peak used memory + 20%
 FULL_CACHE_PCT = 90               # at/above this the cache was full: real demand unknown
 FULL_CACHE_UPSIZE = 1.25          # so size for its usable memory + 25%
-HIGH_SERVER_LOAD_PCT = 70         # suggest Compute Optimized above this
-LOW_SERVER_LOAD_PCT = 30          # suggest Memory Optimized below this (if >= 12 GB)
+HIGH_SERVER_LOAD_PCT = 70         # above this: flag for load test + show a compute option
+LOW_SERVER_LOAD_PCT = 30          # below this (non-prod, >= 12 GB): Memory Optimized
+MEMORY_OPTIMIZED_ENVS_EXCLUDED = {"prod"}   # MO is aimed at dev/test, keep prod on Balanced
+# Balanced is the default for every cache. Compute Optimized is never picked automatically:
+# at the same vCPU count it lists only ~7% cheaper than Balanced but has half the memory,
+# and AMR spreads work over all vCPUs (ACR "server load" measures one Redis thread).
 
 EVICTION_MAP = {
     "volatile-lru": "VolatileLRU", "allkeys-lru": "AllKeysLRU",
@@ -127,12 +135,12 @@ def text(v) -> str:
     return "" if v is None or (isinstance(v, float) and pd.isna(v)) else str(v).strip().lower()
 
 
-def smallest_sku(tier: str, need_usable_gb: float):
-    """Smallest SKU in `tier` whose usable memory covers the need."""
-    for sku, total in AMR_SKUS[tier]:
-        if total * AMR_USABLE_RATIO >= need_usable_gb:
+def smallest_sku(tier: str, need_usable_gb: float, min_vcpu: int = 0):
+    """Smallest SKU in `tier` whose usable memory covers the need (and vCPUs, if given)."""
+    for sku, total, cpu in AMR_SKUS[tier]:
+        if total * AMR_USABLE_RATIO >= need_usable_gb and cpu >= min_vcpu:
             return sku, total
-    return AMR_SKUS[tier][-1]
+    return AMR_SKUS[tier][-1][:2]
 
 
 # --------------------------------------------------------------------------- #
@@ -157,23 +165,29 @@ def map_cache(row: dict) -> dict:
     else:
         need, basis = usable, "no metrics: like-for-like"
 
-    # ---- tier: Balanced by default, hints from server load and size
+    # ---- tier: Balanced by default; Memory Optimized only for quiet non-prod caches
+    env = text(row.get("environment"))
     amr_tier = "Balanced"
-    if load is not None and load >= HIGH_SERVER_LOAD_PCT:
-        amr_tier = "ComputeOptimized"
-        notes.append(f"server load peaked {load:.0f}%: compute optimized suggested")
-    elif (load is not None and load < LOW_SERVER_LOAD_PCT and need is not None
-          and need >= 12 * AMR_USABLE_RATIO):
+    if (load is not None and load < LOW_SERVER_LOAD_PCT and need is not None
+            and need >= 12 * AMR_USABLE_RATIO and env not in MEMORY_OPTIMIZED_ENVS_EXCLUDED):
         amr_tier = "MemoryOptimized"
-        notes.append("low server load + large memory: memory optimized may cost less")
+        notes.append("low server load, non-prod, >= 12 GB: memory optimized (cheaper per GB)")
 
     like_sku = like_total = sku = total = None
     if usable is not None:
         like_sku, like_total = smallest_sku("Balanced", usable)
     if need is not None:
         if amr_tier != "Balanced" and need < AMR_SKUS[amr_tier][0][1] * AMR_USABLE_RATIO:
-            amr_tier = "Balanced"                     # too small for MO/CO: fall back
+            amr_tier = "Balanced"                     # too small for MO: fall back
         sku, total = smallest_sku(amr_tier, need)
+
+    # ---- busy caches: keep Balanced, show the compute option for comparison
+    compute_sku = None
+    if load is not None and load >= HIGH_SERVER_LOAD_PCT and need is not None:
+        compute_sku, _ = smallest_sku("ComputeOptimized", need)
+        notes.append(f"server load peaked {load:.0f}%: load-test {sku} in sandbox; "
+                     f"if cpu-bound compare {compute_sku} ({SKU_VCPU[compute_sku]} vCPU) "
+                     f"with the next balanced size")
 
     # ---- topology / HA (onboarding template values)
     geo = text(row.get("geo_replication")) not in ("", "none")
@@ -221,6 +235,9 @@ def map_cache(row: dict) -> dict:
         "amr_suggested_sku": sku,
         "amr_suggested_total_gb": total,
         "amr_suggested_usable_gb": round(total * AMR_USABLE_RATIO, 1) if total else None,
+        "amr_suggested_vcpus": SKU_VCPU.get(sku),
+        "amr_compute_option_sku": compute_sku,
+        "amr_compute_option_vcpus": SKU_VCPU.get(compute_sku),
         "amr_sizing_change": sizing,
         "amr_deployment_topology": topology,
         "amr_high_availability": ha,
@@ -354,7 +371,7 @@ def build_summary(df: pd.DataFrame) -> list[tuple[str, pd.DataFrame]]:
         "value": [len(df), int(df["amr_instances"].sum()), int(df["amr_pe_total"].sum()),
                   round(df["total_memory_gb"].sum(), 1) if "total_memory_gb" in df else None,
                   round(df["amr_like_for_like_sku"].map(
-                      dict(s for t in AMR_SKUS.values() for s in t)).sum(), 1),
+                      SKU_GB).sum(), 1),
                   round((df["amr_suggested_total_gb"].fillna(0) * df["amr_instances"]).sum(), 1),
                   int(df["amr_mapping_notes"].notna().sum())],
     }))]
@@ -375,6 +392,37 @@ def build_summary(df: pd.DataFrame) -> list[tuple[str, pd.DataFrame]]:
             t = df[col].fillna("(none)").value_counts().rename_axis(col).reset_index(name="caches")
         blocks.append((title, t))
     return blocks
+
+
+def geo_merged_view(df: pd.DataFrame) -> pd.DataFrame:
+    """One row per migration unit: covered geo secondaries removed and named on their primary."""
+    by_name = {text(r.get("name")): r for r in df.to_dict("records")}
+    rows = []
+    for r in df.to_dict("records"):
+        if int(num(r.get("amr_instances")) or 0) == 0:
+            continue                                  # geo secondary, covered by its primary
+        geo = str(r.get("amr_geo_pair_role", "")).startswith("geo primary")
+        partner = by_name.get(text(r.get("geo_partner_name"))) if geo else None
+        tier = text(r.get("sku"))
+        rows.append({
+            **r,
+            "acr_topology": ("geo-replicated (primary read/write, secondary read-only)" if geo
+                             else "standalone (single node, no replica)" if tier == "basic"
+                             else "ha clustered" if truthy(r.get("clustered"))
+                             else "ha (primary + replica)"),
+            "secondary_instance_name": r.get("geo_partner_name") if geo else None,
+            "secondary_source_location": (partner.get("location") if partner is not None
+                                          else r.get("geo_partner_location")) if geo else None,
+            "secondary_source_size": partner.get("size") if partner is not None else None,
+            "amr_secondary_sku": r.get("amr_suggested_sku") if geo else None,   # DR pair: same SKU
+        })
+    v = pd.DataFrame(rows)
+    if v.empty:
+        return v
+    first = ["name", "acr_topology", "secondary_instance_name", "secondary_source_location",
+             "secondary_source_size", "amr_deployment_topology", "amr_suggested_sku",
+             "amr_secondary_sku", "amr_primary_location", "amr_secondary_location"]
+    return v[first + [c for c in v.columns if c not in first]]
 
 
 def write_outputs(df: pd.DataFrame, path: str) -> None:
@@ -401,16 +449,19 @@ def write_outputs(df: pd.DataFrame, path: str) -> None:
         for i in range(2, 14):
             ws.column_dimensions[get_column_letter(i)].width = 13
 
-        df.to_excel(xw, sheet_name="amr_mapping", index=False)
-        ws = xw.sheets["amr_mapping"]
-        ws.freeze_panes = "B2"
-        ws.auto_filter.ref = ws.dimensions
-        for i, col in enumerate(df.columns, 1):
-            cell = ws.cell(row=1, column=i)
-            cell.font = header_font
-            cell.fill = amr_fill if col.startswith("amr_") else header_fill
-            width = max([len(str(col))] + [len(str(v)) for v in df[col].head(500)])
-            ws.column_dimensions[get_column_letter(i)].width = min(max(width + 2, 10), 60)
+        for name, sheet in [("amr_mapping", df), ("amr_mapping_geo_merged", geo_merged_view(df))]:
+            if sheet.empty:
+                sheet = pd.DataFrame({"note": ["nothing to show"]})
+            sheet.to_excel(xw, sheet_name=name, index=False)
+            ws = xw.sheets[name]
+            ws.freeze_panes = "B2"
+            ws.auto_filter.ref = ws.dimensions
+            for i, col in enumerate(sheet.columns, 1):
+                cell = ws.cell(row=1, column=i)
+                cell.font = header_font
+                cell.fill = amr_fill if col.startswith("amr_") else header_fill
+                width = max([len(str(col))] + [len(str(v)) for v in sheet[col].head(500)])
+                ws.column_dimensions[get_column_letter(i)].width = min(max(width + 2, 10), 60)
 
     df.to_csv(path.rsplit(".", 1)[0] + ".csv", index=False)
 
@@ -439,7 +490,8 @@ def main() -> None:
     # a covered geo secondary gets no instance of its own
     covered = out["amr_instances"] == 0
     for col in ["amr_suggested_sku", "amr_suggested_total_gb", "amr_suggested_usable_gb",
-                "amr_sizing_change", "amr_like_for_like_sku"]:
+                "amr_sizing_change", "amr_like_for_like_sku", "amr_suggested_vcpus",
+                "amr_compute_option_sku", "amr_compute_option_vcpus"]:
         out.loc[covered, col] = None
 
     write_outputs(out, args.out)
