@@ -1,0 +1,693 @@
+#!/usr/bin/env python3
+"""
+Azure Cache for Redis (ACR) inventory for the Azure Managed Redis (AMR) migration.
+
+Lists every Azure Cache for Redis instance (Basic / Standard / Premium) and every
+legacy Enterprise / Enterprise Flash cache across all subscriptions you can read,
+normalises tags, adds migration-readiness flags and writes an Excel workbook
+(plus CSVs) for analysis.
+
+Requirements
+------------
+    pip install azure-identity azure-mgmt-resource-subscriptions azure-mgmt-resourcegraph \
+                azure-mgmt-monitor azure-mgmt-redis azure-mgmt-redisenterprise \
+                pandas openpyxl
+
+Permissions: Reader on the subscriptions (Monitoring Reader for --metrics).
+Sign in first with `az login` (DefaultAzureCredential picks it up).
+
+Usage
+-----
+    python acr_inventory.py                       # all subscriptions, full run
+    python acr_inventory.py --fast                # skip metrics + firewall calls
+    python acr_inventory.py --subscriptions <id1> <id2>
+    python acr_inventory.py --metric-days 30 --out acr_inventory.xlsx
+"""
+from __future__ import annotations
+
+import argparse
+import re
+import sys
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
+
+import pandas as pd
+
+# --------------------------------------------------------------------------- #
+# Editable settings
+# --------------------------------------------------------------------------- #
+ENV_TAG_KEYS = ["environment", "env"]            # checked in this order, case-insensitive
+RESOURCE_ID_TAG = "humana-resource-id"
+APPLICATION_ID_TAG = "humana-application-id"
+
+# Order matters: "preprod" is checked before "prod" so "pre-prod" is not read as prod.
+# Values are compared after lowercasing and removing everything but letters/digits,
+# then matched by prefix ("Prod-East" -> "prodeast" -> prod).
+ENV_RULES = [
+    ("preprod", ("preprod", "preprd", "pprd")),
+    ("npe",     ("npe",)),
+    ("prod",    ("production", "prod", "prd", "live")),
+    ("stage",   ("staging", "stage", "stg")),
+    ("uat",     ("uat", "useracceptance")),
+    ("qa",      ("qa", "sit", "qual")),
+    ("dev",     ("development", "dev", "test", "tst", "poc", "sandbox", "sbx", "lab")),
+]
+
+# Memory per cache (per shard for clustered Premium), in GB.
+SKU_SIZE_GB = {
+    "c0": 0.25, "c1": 1, "c2": 2.5, "c3": 6, "c4": 13, "c5": 26, "c6": 53,
+    "p1": 6, "p2": 13, "p3": 26, "p4": 53, "p5": 120,
+}
+
+METRICS = {  # Azure Monitor metric name -> output column
+    "usedmemorypercentage": "peak_used_memory_pct",
+    "usedmemory": "peak_used_memory_gb",
+    "connectedclients": "peak_connected_clients",
+    "serverLoad": "peak_server_load_pct",
+}
+
+MAX_WORKERS = 8
+
+
+
+# --------------------------------------------------------------------------- #
+# Small helpers
+# --------------------------------------------------------------------------- #
+def lower(v):
+    return v.lower() if isinstance(v, str) else v
+
+
+def get_ci(d: dict | None, key: str):
+    """Case-insensitive dict lookup that also treats '_' and '-' as the same."""
+    if not d:
+        return None
+    norm = key.lower().replace("_", "-")
+    for k, v in d.items():
+        if k.lower().replace("_", "-") == norm:
+            return v
+    return None
+
+
+def blank_to_none(v):
+    if v is None:
+        return None
+    if isinstance(v, str) and not v.strip():
+        return None
+    return v
+
+
+def is_true(v) -> bool:
+    return str(v).strip().lower() in ("true", "yes", "1", "enabled")
+
+
+def normalize_env(raw):
+    """Return (normalised env, raw value). Unknown values -> 'other'; missing -> None."""
+    raw = blank_to_none(raw)
+    if raw is None:
+        return None, None
+    compact = re.sub(r"[^a-z0-9]", "", str(raw).lower())
+    for env, prefixes in ENV_RULES:
+        if compact.startswith(prefixes):
+            return env, str(raw)
+    return "other", str(raw)
+
+
+def env_from_tags(tags):
+    for key in ENV_TAG_KEYS:
+        val = blank_to_none(get_ci(tags, key))
+        if val is not None:
+            return normalize_env(val)
+    return None, None
+
+
+MEMORY_BANDS = [  # (upper limit %, label) — a value lands in the first band it fits
+    (20, "0-20%"),
+    (50, "21-50%"),
+    (70, "51-70%"),
+    (90, "71-90%"),
+    (float("inf"), "91-100%"),
+]
+
+
+def memory_band(pct):
+    """Group peak used memory % into bands; None when there is no metric data."""
+    if pct is None or pd.isna(pct):
+        return None
+    for limit, label in MEMORY_BANDS:
+        if pct <= limit:
+            return label
+
+
+def approved_private_endpoints(props) -> int:
+    conns = props.get("privateEndpointConnections") or []
+    count = 0
+    for c in conns:
+        p = c.get("properties", c)
+        state = (p.get("privateLinkServiceConnectionState") or {}).get("status", "")
+        if str(state).lower() == "approved":
+            count += 1
+    return count
+
+
+# --------------------------------------------------------------------------- #
+# Azure collection
+# --------------------------------------------------------------------------- #
+class CachedCredential:
+    """Wraps a credential so each token is fetched once and shared by all threads.
+
+    AzureCliCredential starts a new `az` process for every token request and does
+    not cache, so hundreds of parallel calls (metrics, firewall rules) overwhelm
+    the CLI on Windows ("Failed to invoke the Azure CLI"). This fetches one token
+    per scope under a lock and reuses it until 5 minutes before it expires.
+    """
+
+    def __init__(self, inner):
+        import threading
+        self._inner = inner
+        self._lock = threading.Lock()
+        self._cache = {}
+
+    def get_token(self, *scopes, claims=None, tenant_id=None, **kwargs):
+        import time
+        key = (scopes, claims, tenant_id)
+        with self._lock:
+            tok = self._cache.get(key)
+            if tok is None or tok.expires_on - 300 < time.time():
+                tok = self._inner.get_token(*scopes, claims=claims,
+                                            tenant_id=tenant_id, **kwargs)
+                self._cache[key] = tok
+            return tok
+
+    def close(self):
+        if hasattr(self._inner, "close"):
+            self._inner.close()
+
+
+def get_credential():
+    from azure.identity import DefaultAzureCredential
+    # process_timeout: give a slow Windows `az` call 60s instead of the 10s default
+    return CachedCredential(DefaultAzureCredential(process_timeout=60))
+
+
+def list_subscriptions(cred, only: list[str] | None) -> dict[str, str]:
+    try:  # azure-mgmt-resource >= 26 moved it to azure-mgmt-resource-subscriptions
+        from azure.mgmt.resource.subscriptions import SubscriptionClient
+    except ImportError:  # older azure-mgmt-resource (<= 25)
+        from azure.mgmt.resource import SubscriptionClient
+    subs = {}
+    for s in SubscriptionClient(cred).subscriptions.list():
+        if only and s.subscription_id not in only:
+            continue
+        subs[s.subscription_id] = s.display_name
+    return subs
+
+
+def resource_graph(cred, subscription_ids: list[str], query: str) -> list[dict]:
+    from azure.mgmt.resourcegraph import ResourceGraphClient
+    from azure.mgmt.resourcegraph.models import QueryRequest, QueryRequestOptions
+
+    client = ResourceGraphClient(cred)
+    rows: list[dict] = []
+    for i in range(0, len(subscription_ids), 1000):          # API limit per request
+        chunk = subscription_ids[i:i + 1000]
+        skip_token = None
+        while True:
+            opts = QueryRequestOptions(result_format="objectArray", top=1000,
+                                       skip_token=skip_token)
+            resp = client.resources(QueryRequest(subscriptions=chunk, query=query,
+                                                 options=opts))
+            rows.extend(resp.data)
+            skip_token = resp.skip_token
+            if not skip_token:
+                break
+    return rows
+
+
+ACR_QUERY = """
+resources
+| where type =~ 'microsoft.cache/redis'
+| project id, name, location, resourceGroup, subscriptionId, tags, zones, identity, properties
+"""
+
+ENTERPRISE_QUERY = """
+resources
+| where type =~ 'microsoft.cache/redisenterprise'
+| project id, name, location, resourceGroup, subscriptionId, tags, zones, sku, identity, properties
+"""
+
+
+def fetch_metrics(cred, rows: list[dict], days: int) -> dict[str, dict]:
+    """Peak values over the last `days` days, per resource id."""
+    from azure.mgmt.monitor import MonitorManagementClient
+
+    end = datetime.now(timezone.utc)
+    start = end - timedelta(days=days)
+    timespan = f"{start:%Y-%m-%dT%H:%M:%SZ}/{end:%Y-%m-%dT%H:%M:%SZ}"
+    clients: dict[str, MonitorManagementClient] = {}
+
+    def client_for(sub):
+        if sub not in clients:
+            clients[sub] = MonitorManagementClient(cred, sub)
+        return clients[sub]
+
+    def peak(client, rid, names):
+        resp = client.metrics.list(resource_uri=rid, timespan=timespan,
+                                   interval="PT1H",  # must be ISO 8601 text in azure-mgmt-monitor 7.x
+                                   metricnames=",".join(names), aggregation="Maximum")
+        out = {}
+        for m in resp.value:
+            vals = [d.maximum for ts in m.timeseries for d in ts.data
+                    if d.maximum is not None]
+            out[m.name.value] = max(vals) if vals else None
+        return out
+
+    def one(row):
+        rid, sub = row["id"], row["subscriptionId"]
+        client = client_for(sub)
+        try:
+            return rid, peak(client, rid, list(METRICS))
+        except Exception:                          # fall back one metric at a time
+            result = {}
+            for name in METRICS:
+                try:
+                    result.update(peak(client, rid, [name]))
+                except Exception as e:             # noqa: BLE001
+                    result[name] = None
+                    result.setdefault("_error", str(e)[:200])
+            return rid, result
+
+    for sub in {r["subscriptionId"] for r in rows}:   # create clients up front
+        client_for(sub)
+    with ThreadPoolExecutor(MAX_WORKERS) as pool:
+        results = dict(pool.map(one, rows))
+
+    # Report failures instead of silently leaving blank cells
+    errors = {rid: r["_error"] for rid, r in results.items() if r.get("_error")}
+    if errors:
+        print(f"  warning: metrics failed for {len(errors)} of {len(rows)} caches. "
+              f"First errors:", file=sys.stderr)
+        for rid, err in list(errors.items())[:3]:
+            print(f"    {rid.rsplit('/', 1)[-1]}: {err}", file=sys.stderr)
+    return results
+
+
+def fetch_firewall_counts(cred, rows: list[dict]) -> dict[str, int | None]:
+    from azure.mgmt.redis import RedisManagementClient
+    clients = {s: RedisManagementClient(cred, s) for s in {r["subscriptionId"] for r in rows}}
+
+    def one(row):
+        try:
+            rules = clients[row["subscriptionId"]].firewall_rules.list(
+                row["resourceGroup"], row["name"])
+            return row["id"], sum(1 for _ in rules)
+        except Exception:                          # noqa: BLE001
+            return row["id"], None
+
+    with ThreadPoolExecutor(MAX_WORKERS) as pool:
+        return dict(pool.map(one, rows))
+
+
+def fetch_linked_servers(cred, rows: list[dict]) -> dict[str, dict]:
+    """Geo-replication role and partner for caches that have linked servers."""
+    from azure.mgmt.redis import RedisManagementClient
+    out = {}
+    for row in rows:
+        if not (row.get("properties") or {}).get("linkedServers"):
+            continue
+        client = RedisManagementClient(cred, row["subscriptionId"])
+        try:
+            links = list(client.linked_server.list(row["resourceGroup"], row["name"]))
+        except Exception as e:                     # noqa: BLE001
+            print(f"  warning: linked servers for {row['name']}: {e}", file=sys.stderr)
+            continue
+        if links:
+            ln = links[0]
+            out[row["id"]] = {
+                "role": ln.server_role,                         # Primary / Secondary
+                "partner_id": ln.linked_redis_cache_id,
+                "partner_location": ln.linked_redis_cache_location,
+            }
+    return out
+
+
+def fetch_enterprise_databases(cred, rows: list[dict]) -> dict[str, list]:
+    from azure.mgmt.redisenterprise import RedisEnterpriseManagementClient
+    out = {}
+    for row in rows:
+        client = RedisEnterpriseManagementClient(cred, row["subscriptionId"])
+        try:
+            out[row["id"]] = [db.as_dict() for db in client.databases.list_by_cluster(
+                row["resourceGroup"], row["name"])]
+        except Exception as e:                     # noqa: BLE001
+            print(f"  warning: databases for {row['name']}: {e}", file=sys.stderr)
+            out[row["id"]] = []
+    return out
+
+
+# --------------------------------------------------------------------------- #
+# Row builders (pure functions — no Azure calls)
+# --------------------------------------------------------------------------- #
+def build_acr_row(r: dict, sub_names: dict, metrics: dict | None,
+                  fw_counts: dict | None, geo_links: dict | None = None) -> dict:
+    p = r.get("properties") or {}
+    tags = r.get("tags") or {}
+    cfg = p.get("redisConfiguration") or {}
+    sku = p.get("sku") or {}
+    tier = sku.get("name")                                  # Basic / Standard / Premium
+    size = f"{sku.get('family', '')}{sku.get('capacity', '')}".lower()  # c1, p2 ...
+    shards = p.get("shardCount") or 0
+    size_gb = SKU_SIZE_GB.get(size)
+    total_gb = size_gb * max(shards, 1) if size_gb is not None else None
+
+    # Reserved memory (MB per shard). Azure's used-memory % is measured against
+    # size minus these reservations, not against the full SKU size.
+    def mb(key):
+        try:
+            return float(cfg.get(key))
+        except (TypeError, ValueError):
+            return None
+    reserved_mb = mb("maxmemory-reserved")
+    frag_reserved_mb = mb("maxfragmentationmemory-reserved")
+    usable_gb = None
+    if size_gb is not None:
+        per_shard = size_gb - ((reserved_mb or 0) + (frag_reserved_mb or 0)) / 1024
+        usable_gb = round(per_shard * max(shards, 1), 2)
+
+    env, env_raw = env_from_tags(tags)
+
+    # Persistence
+    aof, rdb = is_true(cfg.get("aof-backup-enabled")), is_true(cfg.get("rdb-backup-enabled"))
+    persistence = "aof+rdb" if aof and rdb else "aof" if aof else "rdb" if rdb else "none"
+
+    # Auth
+    entra = is_true(cfg.get("aad-enabled"))
+    keys = not is_true(p.get("disableAccessKeyAuthentication"))
+    auth = ("both" if entra and keys else "entra id" if entra
+            else "access keys" if keys else "none")
+
+    # Network
+    pe_count = approved_private_endpoints(p)
+    vnet_injected = bool(p.get("subnetId"))
+    linked = p.get("linkedServers") or []
+    geo = "passive geo-replication" if linked else "none"
+    zones = r.get("zones") or []
+    zonal_policy = p.get("zonalAllocationPolicy")
+    zone_redundant = bool(len(zones) > 1 or str(zonal_policy).lower() == "automatic")
+    fw = fw_counts.get(r["id"]) if fw_counts is not None else None
+
+    # Microsoft's migration tool (preview) blockers
+    blockers = []
+    if pe_count:
+        blockers.append("private endpoint")
+    if vnet_injected:
+        blockers.append("vnet injection")
+    if linked:
+        blockers.append("geo-replication")
+
+    row = {
+        # identity
+        "name": r.get("name"),
+        "subscription": sub_names.get(r.get("subscriptionId"), r.get("subscriptionId")),
+        "subscription_id": r.get("subscriptionId"),
+        "resource_group": r.get("resourceGroup"),
+        "location": r.get("location"),
+        # ownership
+        "environment": env,
+        "environment_tag_raw": env_raw,
+        "humana_resource_id": blank_to_none(get_ci(tags, RESOURCE_ID_TAG)),
+        "humana_application_id": blank_to_none(get_ci(tags, APPLICATION_ID_TAG)),
+        # sizing
+        "sku": tier,
+        "size": size,
+        "size_gb_per_shard": size_gb,
+        "shard_count": shards or None,
+        "total_memory_gb": total_gb,
+        "maxmemory_reserved_mb": reserved_mb,
+        "maxfragmentationmemory_reserved_mb": frag_reserved_mb,
+        "usable_memory_gb": usable_gb,
+        "replicas_per_primary": p.get("replicasPerPrimary") or p.get("replicasPerMaster"),
+        "clustered": shards > 0,
+        # resilience
+        "ha_enabled": str(tier).lower() != "basic",
+        "zone_redundant": zone_redundant,
+        "zones": ",".join(map(str, zones)) or None,
+        "geo_replication": geo,
+        "geo_role": None,
+        "geo_partner_name": None,
+        "geo_partner_location": None,
+        # data
+        "data_persistence": persistence,
+        "maxmemory_policy": cfg.get("maxmemory-policy") or "volatile-lru (default)",
+        "keyspace_notifications": blank_to_none(cfg.get("notify-keyspace-events")),
+        "redis_version": p.get("redisVersion"),
+        # auth / network
+        "auth": auth,
+        "public_network_access": p.get("publicNetworkAccess"),
+        "private_endpoints": pe_count,
+        "vnet_injected": vnet_injected,
+        "firewall_rules": fw,
+        "non_tls_port_enabled": bool(p.get("enableNonSslPort")),
+        "min_tls_version": p.get("minimumTlsVersion"),
+        "managed_identity": lower((r.get("identity") or {}).get("type")) or None,
+        # usage (from Azure Monitor)
+        "peak_used_memory_pct": None,
+        "memory_usage_band": None,
+        "peak_used_memory_gb": None,
+        "peak_connected_clients": None,
+        "peak_server_load_pct": None,
+        # migration
+        "ms_tool_eligible": not blockers,
+        "ms_tool_blockers": ", ".join(blockers) or None,
+        "hostname": p.get("hostName"),
+        "provisioning_state": p.get("provisioningState"),
+        "resource_id": r.get("id"),
+    }
+
+    if metrics is not None:
+        m = metrics.get(r["id"]) or {}
+        for name, col in METRICS.items():
+            v = m.get(name)
+            if v is not None and name == "usedmemory":
+                v = v / 1024 ** 3
+            row[col] = round(v, 2) if isinstance(v, float) else v
+    row["memory_usage_band"] = memory_band(row["peak_used_memory_pct"])
+
+    # Geo-replication partner: name from the linked-server id, role/location from the API
+    if linked:
+        link = (geo_links or {}).get(r["id"]) or {}
+        partner_id = link.get("partner_id") or linked[0].get("id", "")
+        row["geo_partner_name"] = partner_id.rstrip("/").rsplit("/", 1)[-1] or None
+        row["geo_role"] = link.get("role")
+        row["geo_partner_location"] = link.get("partner_location")
+    return row
+
+
+def build_enterprise_row(r: dict, sub_names: dict, dbs: list[dict]) -> dict:
+    p = r.get("properties") or {}
+    tags = r.get("tags") or {}
+    sku = r.get("sku") or {}
+    env, env_raw = env_from_tags(tags)
+    db = dbs[0] if dbs else {}
+    persist = db.get("persistence") or {}
+    aof, rdb = persist.get("aof_enabled"), persist.get("rdb_enabled")
+    geo = db.get("geo_replication") or {}
+    linked = geo.get("linked_databases") or []
+    modules = [m.get("name") for m in (db.get("modules") or [])]
+    keys_auth = db.get("access_keys_authentication")
+    zones = r.get("zones") or []
+
+    return {
+        "name": r.get("name"),
+        "subscription": sub_names.get(r.get("subscriptionId"), r.get("subscriptionId")),
+        "subscription_id": r.get("subscriptionId"),
+        "resource_group": r.get("resourceGroup"),
+        "location": r.get("location"),
+        "environment": env,
+        "environment_tag_raw": env_raw,
+        "humana_resource_id": blank_to_none(get_ci(tags, RESOURCE_ID_TAG)),
+        "humana_application_id": blank_to_none(get_ci(tags, APPLICATION_ID_TAG)),
+        "sku": sku.get("name"),
+        "capacity": sku.get("capacity"),
+        "clustering_policy": db.get("clustering_policy"),
+        "eviction_policy": db.get("eviction_policy"),
+        "data_persistence": ("aof+rdb" if aof and rdb else "aof" if aof
+                             else "rdb" if rdb else "none" if db else None),
+        "geo_replication": "active geo-replication" if len(linked) > 1 else "none",
+        "modules": ", ".join(filter(None, modules)) or None,
+        "auth": ("access keys" if str(keys_auth).lower() != "disabled" else "entra id")
+                if db else None,
+        "zone_redundant": len(zones) > 1,
+        "private_endpoints": approved_private_endpoints(p),
+        "min_tls_version": p.get("minimumTlsVersion"),
+        "redis_version": p.get("redisVersion"),
+        "hostname": p.get("hostName"),
+        "retires": "2027-03-31",
+        "resource_id": r.get("id"),
+    }
+
+
+# --------------------------------------------------------------------------- #
+# Output
+# --------------------------------------------------------------------------- #
+def lowercase_frame(df: pd.DataFrame) -> pd.DataFrame:
+    for col in df.columns:
+        s = df[col]
+        if pd.api.types.is_bool_dtype(s) or pd.api.types.is_numeric_dtype(s):
+            continue
+        df[col] = s.map(lower)
+    return df
+
+
+def build_summary(acr: pd.DataFrame, ent: pd.DataFrame) -> list[tuple[str, pd.DataFrame]]:
+    blocks = []
+    if not acr.empty:
+        a = acr.copy()
+        a["environment"] = a["environment"].fillna("(missing)")
+        blocks.append(("Totals", pd.DataFrame({
+            "metric": ["acr caches (basic/standard/premium)", "enterprise caches",
+                       "total provisioned memory gb (acr)",
+                       "missing environment tag", "missing humana-application-id",
+                       "missing humana-resource-id",
+                       "eligible for microsoft migration tool",
+                       "blocked from microsoft migration tool"],
+            "value": [len(acr), len(ent), round(acr["total_memory_gb"].sum(), 1),
+                      int(acr["environment"].isna().sum()),
+                      int(acr["humana_application_id"].isna().sum()),
+                      int(acr["humana_resource_id"].isna().sum()),
+                      int(acr["ms_tool_eligible"].sum()),
+                      int((~acr["ms_tool_eligible"]).sum())],
+        })))
+        blocks.append(("Caches by environment and SKU",
+                       pd.crosstab(a["environment"], a["sku"], margins=True,
+                                   margins_name="total").reset_index()))
+        blocks.append(("Memory (GB) by environment and SKU",
+                       pd.crosstab(a["environment"], a["sku"], values=a["total_memory_gb"],
+                                   aggfunc="sum", margins=True, margins_name="total")
+                       .round(1).fillna(0).reset_index()))
+        for col, title in [("auth", "Authentication"),
+                           ("data_persistence", "Data persistence"),
+                           ("geo_replication", "Geo-replication"),
+                           ("ms_tool_blockers", "Migration tool blockers"),
+                           ("maxmemory_policy", "Max memory policy"),
+                           ("redis_version", "Redis version"),
+                           ("subscription", "Caches per subscription")]:
+            vc = (a[col].fillna("(none)").value_counts().rename_axis(col)
+                  .reset_index(name="caches"))
+            blocks.append((title, vc))
+        if a["memory_usage_band"].notna().any():
+            order = [label for _, label in MEMORY_BANDS] + ["(no data)"]
+            band = a["memory_usage_band"].fillna("(no data)")
+            blocks.append(("Peak memory used: caches by environment",
+                           pd.crosstab(band, a["environment"], margins=True,
+                                       margins_name="total")
+                           .reindex(order + ["total"]).dropna(how="all").fillna(0)
+                           .astype(int).rename_axis("memory_usage_band").reset_index()))
+    return blocks
+
+
+def write_outputs(acr: pd.DataFrame, ent: pd.DataFrame, path: str) -> None:
+    from openpyxl.styles import Font, PatternFill
+    from openpyxl.utils import get_column_letter
+
+    unmapped = pd.concat([acr, ent])[["environment", "environment_tag_raw"]] \
+        if not (acr.empty and ent.empty) else pd.DataFrame()
+    if not unmapped.empty:
+        unmapped = (unmapped[unmapped["environment"] == "other"]["environment_tag_raw"]
+                    .value_counts().rename_axis("environment_tag_raw")
+                    .reset_index(name="caches"))
+
+    header_font = Font(bold=True, color="FFFFFF")
+    header_fill = PatternFill("solid", fgColor="1F4E78")
+    title_font = Font(bold=True, size=12)
+
+    with pd.ExcelWriter(path, engine="openpyxl") as xw:
+        # Summary sheet: stacked blocks
+        row = 0
+        blocks = build_summary(acr, ent)
+        pd.DataFrame().to_excel(xw, sheet_name="summary")
+        ws = xw.sheets["summary"]
+        for title, df in blocks:
+            ws.cell(row=row + 1, column=1, value=title).font = title_font
+            df.to_excel(xw, sheet_name="summary", startrow=row + 1, index=False)
+            for c in range(1, len(df.columns) + 1):
+                cell = ws.cell(row=row + 2, column=c)
+                cell.font, cell.fill = header_font, header_fill
+            row += len(df) + 4
+        ws.column_dimensions["A"].width = 42
+        for c in "BCDEFG":
+            ws.column_dimensions[c].width = 14
+
+        for name, df in [("acr_inventory", acr), ("enterprise_inventory", ent),
+                         ("unmapped_env_tags", unmapped)]:
+            if df.empty:
+                df = pd.DataFrame({"note": ["none found"]})
+            df.to_excel(xw, sheet_name=name, index=False)
+            ws = xw.sheets[name]
+            ws.freeze_panes = "B2"
+            ws.auto_filter.ref = ws.dimensions
+            for i, col in enumerate(df.columns, 1):
+                cell = ws.cell(row=1, column=i)
+                cell.font, cell.fill = header_font, header_fill
+                width = max([len(str(col))] + [len(str(v)) for v in df[col].head(500)])
+                ws.column_dimensions[get_column_letter(i)].width = min(max(width + 2, 10), 50)
+
+    base = path.rsplit(".", 1)[0]
+    acr.to_csv(f"{base}_acr.csv", index=False)
+    ent.to_csv(f"{base}_enterprise.csv", index=False)
+
+
+# --------------------------------------------------------------------------- #
+# Main
+# --------------------------------------------------------------------------- #
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--subscriptions", nargs="*", help="limit to these subscription ids")
+    ap.add_argument("--out", default="acr_inventory.xlsx")
+    ap.add_argument("--metric-days", type=int, default=30)
+    ap.add_argument("--fast", action="store_true",
+                    help="skip Azure Monitor metrics and firewall rule lookups")
+    args = ap.parse_args()
+
+    cred = get_credential()
+    print("Listing subscriptions...")
+    subs = list_subscriptions(cred, args.subscriptions)
+    print(f"  {len(subs)} subscriptions")
+
+    print("Querying Azure Resource Graph...")
+    acr_rows = resource_graph(cred, list(subs), ACR_QUERY)
+    ent_all = resource_graph(cred, list(subs), ENTERPRISE_QUERY)
+    # redisEnterprise also holds AMR (Balanced/MemoryOptimized/...); keep legacy tiers only
+    ent_rows = [r for r in ent_all
+                if str((r.get("sku") or {}).get("name", "")).startswith("Enterprise")]
+    print(f"  {len(acr_rows)} basic/standard/premium caches, "
+          f"{len(ent_rows)} enterprise caches, "
+          f"{len(ent_all) - len(ent_rows)} existing azure managed redis instances")
+
+    metrics = fw = None
+    if not args.fast and acr_rows:
+        print(f"Reading peak metrics for the last {args.metric_days} days...")
+        metrics = fetch_metrics(cred, acr_rows, args.metric_days)
+        print("Counting firewall rules...")
+        fw = fetch_firewall_counts(cred, acr_rows)
+
+    print("Reading geo-replication links...")
+    geo_links = fetch_linked_servers(cred, acr_rows)
+    ent_dbs = fetch_enterprise_databases(cred, ent_rows) if ent_rows else {}
+
+    acr = pd.DataFrame([build_acr_row(r, subs, metrics, fw, geo_links) for r in acr_rows])
+    ent = pd.DataFrame([build_enterprise_row(r, subs, ent_dbs.get(r["id"], []))
+                        for r in ent_rows])
+    if not acr.empty:
+        acr = lowercase_frame(acr).sort_values(["environment", "subscription", "name"],
+                                               na_position="last")
+    if not ent.empty:
+        ent = lowercase_frame(ent).sort_values(["environment", "subscription", "name"],
+                                               na_position="last")
+
+    write_outputs(acr, ent, args.out)
+    print(f"Done: {args.out}")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,450 @@
+#!/usr/bin/env python3
+"""
+Map Azure Cache for Redis (ACR) caches to Azure Managed Redis (AMR) targets.
+
+Reads the output of acr_inventory.py (the .xlsx or the _acr.csv) and writes
+amr_mapping.xlsx with a suggested AMR SKU, tier, topology, HA, clustering,
+eviction and persistence per cache — in the values the AMR onboarding
+template expects. No Azure calls; re-run it as often as you like after
+changing the rules below.
+
+Requirements
+------------
+    pip install pandas openpyxl
+
+Usage
+-----
+    python amr_mapping.py                                  # reads acr_inventory.xlsx
+    python amr_mapping.py --in acr_inventory_acr.csv --out amr_mapping.xlsx
+"""
+from __future__ import annotations
+
+import argparse
+import sys
+
+import pandas as pd
+
+# --------------------------------------------------------------------------- #
+# Editable rules
+# --------------------------------------------------------------------------- #
+# AMR SKUs and total memory (GB). AMR keeps ~20% for overhead, so
+# usable memory = total x AMR_USABLE_RATIO (B10: 12 GB total, ~9.6 GB usable).
+AMR_SKUS = {
+    "Balanced": [("Balanced_B0", 0.5), ("Balanced_B1", 1), ("Balanced_B3", 3),
+                 ("Balanced_B5", 6), ("Balanced_B10", 12), ("Balanced_B20", 24),
+                 ("Balanced_B50", 60), ("Balanced_B100", 120), ("Balanced_B150", 180),
+                 ("Balanced_B250", 240), ("Balanced_B350", 360), ("Balanced_B500", 480),
+                 ("Balanced_B700", 720), ("Balanced_B1000", 960)],
+    "MemoryOptimized": [("MemoryOptimized_M10", 12), ("MemoryOptimized_M20", 24),
+                        ("MemoryOptimized_M50", 60), ("MemoryOptimized_M100", 120),
+                        ("MemoryOptimized_M150", 180), ("MemoryOptimized_M250", 240),
+                        ("MemoryOptimized_M350", 360), ("MemoryOptimized_M500", 480),
+                        ("MemoryOptimized_M700", 720), ("MemoryOptimized_M1000", 960),
+                        ("MemoryOptimized_M1500", 1440), ("MemoryOptimized_M2000", 1920)],
+    "ComputeOptimized": [("ComputeOptimized_X3", 3), ("ComputeOptimized_X5", 6),
+                         ("ComputeOptimized_X10", 12), ("ComputeOptimized_X20", 24),
+                         ("ComputeOptimized_X50", 60), ("ComputeOptimized_X100", 120),
+                         ("ComputeOptimized_X150", 180), ("ComputeOptimized_X250", 240),
+                         ("ComputeOptimized_X350", 360), ("ComputeOptimized_X500", 480),
+                         ("ComputeOptimized_X700", 720)],
+}
+AMR_USABLE_RATIO = 0.80
+AMR_PREVIEW_ABOVE_GB = 350        # sizes over 350 GB are preview
+GEO_REPLICATION_MIN_GB = 12       # active geo-replication needs B10 or larger
+NOCLUSTER_MAX_GB = 25             # NoCluster policy is only available up to 25 GB
+
+# Self-service topologies (onboarding template):
+#   STANDALONE       NoCluster / EnterpriseCluster, no HA            -> 1 instance, 1 node
+#   HA               EnterpriseCluster / OSSCluster, HA              -> 1 instance, 2 nodes
+#   DR-ActiveActive  EnterpriseCluster / OSSCluster, HA, geo-repl.   -> 2 instances (2 regions)
+#   DR-ActivePassive EnterpriseCluster / OSSCluster, HA, no geo-repl -> 2 instances (2 regions)
+BASIC_TOPOLOGY = "STANDALONE"     # ACR Basic (no replica, no SLA)
+DEFAULT_TOPOLOGY = "HA"           # ACR Standard / Premium
+GEO_TOPOLOGY = "DR-ActiveActive"  # ACR geo-replicated pair: replicated data -> active geo-replication
+GROWTH_HEADROOM = 1.20            # size for peak used memory + 20%
+FULL_CACHE_PCT = 90               # at/above this the cache was full: real demand unknown
+FULL_CACHE_UPSIZE = 1.25          # so size for its usable memory + 25%
+HIGH_SERVER_LOAD_PCT = 70         # suggest Compute Optimized above this
+LOW_SERVER_LOAD_PCT = 30          # suggest Memory Optimized below this (if >= 12 GB)
+
+EVICTION_MAP = {
+    "volatile-lru": "VolatileLRU", "allkeys-lru": "AllKeysLRU",
+    "volatile-lfu": "VolatileLFU", "allkeys-lfu": "AllKeysLFU",
+    "volatile-random": "VolatileRandom", "allkeys-random": "AllKeysRandom",
+    "volatile-ttl": "VolatileTTL", "noeviction": "NoEviction",
+}
+
+# --------------------------------------------------------------------------- #
+# Landing zone placement (editable)
+# --------------------------------------------------------------------------- #
+# Target subscription by environment. Anything not listed goes to the default.
+ENV_SUBSCRIPTION = {
+    "prod": "az3-dps-prd",
+    # "preprod": "az3-dps-prd",   # uncomment if preprod belongs in the prod landing zone
+}
+DEFAULT_SUBSCRIPTION = "az3-dps-npe"
+
+# Landing zone regions. Every AMR instance gets one private endpoint in each.
+LZ_REGIONS = ["eastus2", "centralus"]
+# Source ACR region -> AMR primary region. Unlisted regions use DEFAULT_PRIMARY_REGION.
+REGION_MAP = {
+    "eastus2": "eastus2", "eastus": "eastus2",
+    "centralus": "centralus", "northcentralus": "centralus",
+    "southcentralus": "centralus", "westcentralus": "centralus",
+}
+DEFAULT_PRIMARY_REGION = "eastus2"
+
+# Inventory columns carried into the mapping sheet for context
+CONTEXT_COLUMNS = [
+    "name", "subscription", "resource_group", "location", "environment",
+    "humana_application_id", "humana_resource_id",
+    "sku", "size", "shard_count", "replicas_per_primary", "clustered", "total_memory_gb", "usable_memory_gb",
+    "peak_used_memory_pct", "memory_usage_band", "peak_used_memory_gb",
+    "peak_server_load_pct", "peak_connected_clients",
+    "geo_replication", "geo_role", "geo_partner_name", "geo_partner_location",
+    "data_persistence", "maxmemory_policy", "auth",
+    "private_endpoints", "ms_tool_eligible",
+]
+
+
+# --------------------------------------------------------------------------- #
+# Helpers
+# --------------------------------------------------------------------------- #
+def num(v):
+    """Float or None (handles blanks/NaN from Excel and CSV)."""
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return None
+    return None if pd.isna(f) else f
+
+
+def truthy(v) -> bool:
+    return str(v).strip().lower() in ("true", "1", "yes")
+
+
+def text(v) -> str:
+    return "" if v is None or (isinstance(v, float) and pd.isna(v)) else str(v).strip().lower()
+
+
+def smallest_sku(tier: str, need_usable_gb: float):
+    """Smallest SKU in `tier` whose usable memory covers the need."""
+    for sku, total in AMR_SKUS[tier]:
+        if total * AMR_USABLE_RATIO >= need_usable_gb:
+            return sku, total
+    return AMR_SKUS[tier][-1]
+
+
+# --------------------------------------------------------------------------- #
+# Mapping rules
+# --------------------------------------------------------------------------- #
+def map_cache(row: dict) -> dict:
+    notes = []
+    tier = text(row.get("sku"))
+    usable = num(row.get("usable_memory_gb")) or num(row.get("total_memory_gb"))
+    peak_gb = num(row.get("peak_used_memory_gb"))
+    peak_pct = num(row.get("peak_used_memory_pct"))
+    load = num(row.get("peak_server_load_pct"))
+
+    # ---- how much usable memory the AMR instance needs
+    if usable is None:
+        need, basis = None, "unknown sku size"
+    elif peak_pct is not None and peak_pct >= FULL_CACHE_PCT:
+        need, basis = usable * FULL_CACHE_UPSIZE, "cache was full: usable +25%"
+        notes.append("peaked >= 90%: check evicted keys, demand may be higher")
+    elif peak_gb is not None:
+        need, basis = max(peak_gb * GROWTH_HEADROOM, 0.1), "peak used +20%"
+    else:
+        need, basis = usable, "no metrics: like-for-like"
+
+    # ---- tier: Balanced by default, hints from server load and size
+    amr_tier = "Balanced"
+    if load is not None and load >= HIGH_SERVER_LOAD_PCT:
+        amr_tier = "ComputeOptimized"
+        notes.append(f"server load peaked {load:.0f}%: compute optimized suggested")
+    elif (load is not None and load < LOW_SERVER_LOAD_PCT and need is not None
+          and need >= 12 * AMR_USABLE_RATIO):
+        amr_tier = "MemoryOptimized"
+        notes.append("low server load + large memory: memory optimized may cost less")
+
+    like_sku = like_total = sku = total = None
+    if usable is not None:
+        like_sku, like_total = smallest_sku("Balanced", usable)
+    if need is not None:
+        if amr_tier != "Balanced" and need < AMR_SKUS[amr_tier][0][1] * AMR_USABLE_RATIO:
+            amr_tier = "Balanced"                     # too small for MO/CO: fall back
+        sku, total = smallest_sku(amr_tier, need)
+
+    # ---- topology / HA (onboarding template values)
+    geo = text(row.get("geo_replication")) not in ("", "none")
+    if tier == "basic":
+        topology, ha = BASIC_TOPOLOGY, False
+    elif geo:
+        topology, ha = GEO_TOPOLOGY, True
+        notes.append(f"acr passive geo-replication -> {GEO_TOPOLOGY}: review")
+        if (GEO_TOPOLOGY == "DR-ActiveActive" and total is not None
+                and total < GEO_REPLICATION_MIN_GB):
+            sku, total = smallest_sku("Balanced", GEO_REPLICATION_MIN_GB * AMR_USABLE_RATIO)
+            notes.append("geo-replication needs B10 or larger")
+    else:
+        topology, ha = DEFAULT_TOPOLOGY, True
+
+    if total is not None and total > AMR_PREVIEW_ABOVE_GB:
+        notes.append("target size is preview (> 350 GB)")
+
+    # ---- clustering
+    if truthy(row.get("clustered")):
+        clustering = "OSSCluster"
+    elif topology == "STANDALONE" and (total is None or total <= NOCLUSTER_MAX_GB):
+        clustering = "NoCluster"                   # like-for-like for a single Basic node
+    else:
+        clustering = "EnterpriseCluster"
+        notes.append("not clustered today: enterprise policy unless client is cluster-aware")
+
+    # ---- persistence / eviction / auth
+    persistence = text(row.get("data_persistence")) or "none"
+    if topology == "DR-ActiveActive" and persistence != "none":
+        notes.append("persistence not allowed with active geo-replication")
+        persistence = "none"
+    policy = text(row.get("maxmemory_policy")).split(" ")[0]
+    auth = text(row.get("auth"))
+
+    sizing = None
+    if like_total is not None and total is not None:
+        sizing = ("downsize" if total < like_total else
+                  "upsize" if total > like_total else "same")
+
+    return {
+        "amr_sizing_basis": basis,
+        "amr_need_usable_gb": round(need, 2) if need is not None else None,
+        "amr_like_for_like_sku": like_sku,
+        "amr_suggested_sku": sku,
+        "amr_suggested_total_gb": total,
+        "amr_suggested_usable_gb": round(total * AMR_USABLE_RATIO, 1) if total else None,
+        "amr_sizing_change": sizing,
+        "amr_deployment_topology": topology,
+        "amr_high_availability": ha,
+        "amr_clustering_policy": clustering,
+        "amr_eviction_policy": EVICTION_MAP.get(policy, "VolatileLRU"),
+        "amr_persistence": persistence,
+        "amr_auth": "MicrosoftEntraID" if auth == "entra id" else "AccessKey (review)",
+        "amr_mapping_notes": "; ".join(notes) or None,
+    }
+
+
+def region(loc) -> str | None:
+    """'East US 2' / 'eastus2' -> 'eastus2'."""
+    t = text(loc).replace(" ", "")
+    return t or None
+
+
+def lz_region(loc) -> str:
+    return REGION_MAP.get(region(loc) or "", DEFAULT_PRIMARY_REGION)
+
+
+def other_region(r: str) -> str:
+    return next(x for x in LZ_REGIONS if x != r)
+
+
+def place_in_landing_zone(inv: pd.DataFrame) -> pd.DataFrame:
+    """Target subscription, primary/secondary region, instance and PE counts.
+
+    A geo-replicated ACR pair becomes ONE AMR DR pair: the primary cache's row
+    carries both instances (primary + secondary region); the secondary cache's
+    row is marked as covered and adds nothing.
+    """
+    rows = inv.to_dict("records")
+    by_name = {}
+    for r in rows:
+        by_name.setdefault(text(r.get("name")), []).append(r)
+
+    def partner_of(r):
+        cands = by_name.get(text(r.get("geo_partner_name")), [])
+        loc = region(r.get("geo_partner_location"))
+        for c in cands:                      # prefer the one in the expected location
+            if loc is None or region(c.get("location")) == loc:
+                return c
+        return cands[0] if cands else None
+
+    out = []
+    for r in rows:
+        notes = []
+        env = text(r.get("environment"))
+        sub = ENV_SUBSCRIPTION.get(env, DEFAULT_SUBSCRIPTION)
+        if not env:
+            notes.append(f"no environment tag: assumed {sub}")
+        elif env not in ENV_SUBSCRIPTION and env not in (
+                "npe", "dev", "qa", "uat", "stage", "preprod"):
+            notes.append(f"environment '{env}': assumed {sub}")
+
+        own = region(r.get("location"))
+        primary = lz_region(own)
+        if own not in REGION_MAP:
+            notes.append(f"source region {own} not in landing zone: placed in {primary}")
+        secondary, role, instances = None, "standalone", 1
+
+        if text(r.get("geo_replication")) not in ("", "none"):
+            partner = partner_of(r)
+            geo_role = text(r.get("geo_role"))
+            if not geo_role:                  # role unknown: infer
+                p_role = text(partner.get("geo_role")) if partner is not None else ""
+                if p_role:
+                    geo_role = "secondary" if p_role == "primary" else "primary"
+                elif partner is not None:
+                    # the cache in DEFAULT_PRIMARY_REGION is primary; tie -> name order
+                    mine = primary == DEFAULT_PRIMARY_REGION
+                    theirs = lz_region(partner.get("location")) == DEFAULT_PRIMARY_REGION
+                    if mine != theirs:
+                        geo_role = "primary" if mine else "secondary"
+                    else:
+                        geo_role = ("primary" if text(r.get("name")) <= text(partner.get("name"))
+                                    else "secondary")
+                else:
+                    geo_role = "primary"
+                notes.append(f"geo role not reported: assumed {geo_role}")
+
+            if geo_role == "secondary" and partner is not None:
+                role, instances = "geo secondary (covered by primary)", 0
+                p_primary = lz_region(partner.get("location"))
+                primary, secondary = p_primary, (lz_region(own) if lz_region(own) != p_primary
+                                                 else other_region(p_primary))
+                sub = ENV_SUBSCRIPTION.get(text(partner.get("environment")), DEFAULT_SUBSCRIPTION)
+                notes.append(f"covered by AMR DR pair of {text(partner.get('name'))}")
+            else:
+                if geo_role == "secondary":
+                    notes.append("geo secondary but primary not in inventory: planned as primary")
+                role, instances = "geo primary (dr pair)", 2
+                p_loc = r.get("geo_partner_location")
+                if region(p_loc) is None and partner is not None:
+                    p_loc = partner.get("location")
+                secondary = lz_region(p_loc) if region(p_loc) else other_region(primary)
+                if secondary == primary:
+                    secondary = other_region(primary)
+
+        out.append({
+            "amr_target_subscription": sub,
+            "amr_primary_location": primary,
+            "amr_secondary_location": secondary,
+            "amr_geo_pair_role": role,
+            "amr_instances": instances,
+            **{f"amr_pe_{reg}": instances for reg in LZ_REGIONS},
+            "amr_pe_total": instances * len(LZ_REGIONS),
+            "_lz_notes": "; ".join(notes) or None,
+        })
+    return pd.DataFrame(out)
+
+
+# --------------------------------------------------------------------------- #
+# I/O
+# --------------------------------------------------------------------------- #
+def read_inventory(path: str) -> pd.DataFrame:
+    if path.lower().endswith((".xlsx", ".xlsm")):
+        return pd.read_excel(path, sheet_name="acr_inventory")
+    return pd.read_csv(path)
+
+
+def build_summary(df: pd.DataFrame) -> list[tuple[str, pd.DataFrame]]:
+    blocks = [("Totals", pd.DataFrame({
+        "metric": ["caches mapped", "amr instances to build",
+                   "private endpoints to create",
+                   "acr total memory gb (today)",
+                   "amr like-for-like total gb",
+                   "amr suggested total gb",
+                   "caches flagged for review"],
+        "value": [len(df), int(df["amr_instances"].sum()), int(df["amr_pe_total"].sum()),
+                  round(df["total_memory_gb"].sum(), 1) if "total_memory_gb" in df else None,
+                  round(df["amr_like_for_like_sku"].map(
+                      dict(s for t in AMR_SKUS.values() for s in t)).sum(), 1),
+                  round((df["amr_suggested_total_gb"].fillna(0) * df["amr_instances"]).sum(), 1),
+                  int(df["amr_mapping_notes"].notna().sum())],
+    }))]
+    env = df["environment"].fillna("(missing)") if "environment" in df else None
+    for col, title in [("amr_target_subscription", "Target subscription"),
+                       ("amr_primary_location", "Primary location"),
+                       ("amr_geo_pair_role", "Geo pair role"),
+                       ("amr_suggested_sku", "Suggested SKU"),
+                       ("amr_sizing_change", "Sizing vs like-for-like"),
+                       ("amr_sizing_basis", "Sizing basis"),
+                       ("amr_deployment_topology", "Deployment topology"),
+                       ("amr_clustering_policy", "Clustering policy"),
+                       ("amr_auth", "Authentication")]:
+        if env is not None:
+            t = pd.crosstab(df[col].fillna("(none)"), env, margins=True,
+                            margins_name="total").reset_index()
+        else:
+            t = df[col].fillna("(none)").value_counts().rename_axis(col).reset_index(name="caches")
+        blocks.append((title, t))
+    return blocks
+
+
+def write_outputs(df: pd.DataFrame, path: str) -> None:
+    from openpyxl.styles import Font, PatternFill
+    from openpyxl.utils import get_column_letter
+
+    header_font = Font(bold=True, color="FFFFFF")
+    header_fill = PatternFill("solid", fgColor="1F4E78")
+    amr_fill = PatternFill("solid", fgColor="385723")      # green headers for AMR columns
+    title_font = Font(bold=True, size=12)
+
+    with pd.ExcelWriter(path, engine="openpyxl") as xw:
+        pd.DataFrame().to_excel(xw, sheet_name="summary")
+        ws = xw.sheets["summary"]
+        row = 0
+        for title, block in build_summary(df):
+            ws.cell(row=row + 1, column=1, value=title).font = title_font
+            block.to_excel(xw, sheet_name="summary", startrow=row + 1, index=False)
+            for c in range(1, len(block.columns) + 1):
+                cell = ws.cell(row=row + 2, column=c)
+                cell.font, cell.fill = header_font, header_fill
+            row += len(block) + 4
+        ws.column_dimensions["A"].width = 40
+        for i in range(2, 14):
+            ws.column_dimensions[get_column_letter(i)].width = 13
+
+        df.to_excel(xw, sheet_name="amr_mapping", index=False)
+        ws = xw.sheets["amr_mapping"]
+        ws.freeze_panes = "B2"
+        ws.auto_filter.ref = ws.dimensions
+        for i, col in enumerate(df.columns, 1):
+            cell = ws.cell(row=1, column=i)
+            cell.font = header_font
+            cell.fill = amr_fill if col.startswith("amr_") else header_fill
+            width = max([len(str(col))] + [len(str(v)) for v in df[col].head(500)])
+            ws.column_dimensions[get_column_letter(i)].width = min(max(width + 2, 10), 60)
+
+    df.to_csv(path.rsplit(".", 1)[0] + ".csv", index=False)
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--in", dest="inp", default="acr_inventory.xlsx",
+                    help="acr_inventory.xlsx or acr_inventory_acr.csv")
+    ap.add_argument("--out", default="amr_mapping.xlsx")
+    args = ap.parse_args()
+
+    inv = read_inventory(args.inp)
+    if inv.empty or "name" not in inv.columns:
+        sys.exit(f"No caches found in {args.inp}")
+
+    inv = inv.reset_index(drop=True)
+    mapped = pd.DataFrame([map_cache(r) for r in inv.to_dict("records")])
+    placed = place_in_landing_zone(inv)
+    # merge landing-zone notes into the mapping notes
+    notes = [("; ".join(x for x in (a, b) if isinstance(x, str) and x) or None)
+             for a, b in zip(mapped["amr_mapping_notes"], placed.pop("_lz_notes"))]
+    mapped["amr_mapping_notes"] = notes
+    context = inv[[c for c in CONTEXT_COLUMNS if c in inv.columns]]
+    out = pd.concat([context, placed, mapped], axis=1)
+    # a covered geo secondary gets no instance of its own
+    covered = out["amr_instances"] == 0
+    for col in ["amr_suggested_sku", "amr_suggested_total_gb", "amr_suggested_usable_gb",
+                "amr_sizing_change", "amr_like_for_like_sku"]:
+        out.loc[covered, col] = None
+
+    write_outputs(out, args.out)
+    print(f"Mapped {len(out)} caches -> {args.out}")
+
+
+if __name__ == "__main__":
+    main()
